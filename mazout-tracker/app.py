@@ -169,32 +169,37 @@ def fetch_jasmin_price(quantity_liters: int = 2000, postcode: str = "7130") -> M
 
 
 def fetch_groupasol_price(url: str = DEFAULT_GROUPASOL_URL, quantity_liters: int = 2000) -> MazoutQuote:
-    """Récupère le meilleur prix au litre sur Groupasol."""
+    """Récupère le meilleur prix au litre sur Groupasol (offres locales en priorité)."""
     with _http_session() as session:
         resp = session.get(url, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         page_text = html_lib.unescape(resp.text)
 
-    match = re.search(
-        r"Meilleur prix Groupasol.*?soit[\s\xa0]+([\d.,]+)[\s\xa0]*€/L",
-        page_text,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
-        match = re.search(
-            r"Prix Groupasol[\s\xa0]+([\d.,]+)[\s\xa0]*€/L",
-            page_text,
-            re.IGNORECASE,
-        )
-    if not match:
-        raise ValueError("Prix Groupasol (€/L) introuvable sur la page")
+    offer_blocks = re.findall(r'class="price-wrapper[^"]*">.{0,400}', page_text, re.S)
+    offer_unit_prices = []
+    for block in offer_blocks:
+        clean_block = re.sub(r"<[^>]+>", " ", block)
+        m = re.search(r"([\d.,]+)[\s\xa0]*€/litre", clean_block, re.IGNORECASE)
+        if m:
+            offer_unit_prices.append(float(m.group(1).replace(",", ".")))
 
-    unit_eur = round(float(match.group(1).replace(",", ".")), 4)
+    if offer_unit_prices:
+        unit_eur = round(min(offer_unit_prices), 4)
+    else:
+        match = re.search(
+            r"Meilleur prix Groupasol.*?soit[\s\xa0]+([\d.,]+)[\s\xa0]*€/L",
+            page_text,
+            re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            raise ValueError("Prix Groupasol (€/L) introuvable sur la page")
+        unit_eur = round(float(match.group(1).replace(",", ".")), 4)
+
     total_eur = round(unit_eur * quantity_liters, 2)
     return MazoutQuote(
         supplier_slug="groupasol",
         supplier_name="Groupasol",
-        product="Mazout standard",
+        product="Mazout standard (H0)",
         quantity_liters=quantity_liters,
         total_eur=total_eur,
         unit_eur_per_l=unit_eur,

@@ -1,6 +1,6 @@
 name: "Mazout Tracker"
 description: "Suivi quotidien des prix du mazout au litre (Lurquin, Jasmin, Groupasol) vers Home Assistant via MQTT Discovery."
-version: "0.2.0"
+version: "0.2.1"
 slug: "mazout_tracker"
 url: "https://github.com/jervds/ha-apps/tree/main/mazout-tracker"
 init: false
