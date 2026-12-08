@@ -1,6 +1,6 @@
 name: "Mazout Tracker"
-description: "Suivi quotidien des prix du mazout de chauffage (2000L) chez Lurquin et Jasmin vers Home Assistant via MQTT Discovery."
-version: "0.1.0"
+description: "Suivi quotidien des prix du mazout au litre (Lurquin, Jasmin, Groupasol) vers Home Assistant via MQTT Discovery."
+version: "0.2.0"
 slug: "mazout_tracker"
 url: "https://github.com/jervds/ha-apps/tree/main/mazout-tracker"
 init: false
@@ -12,6 +12,7 @@ services:
 options:
   quantity_liters: 2000
   postcode: "7130"
+  groupasol_url: "https://groupasol.com/fr/prix/Mazout/Belgique/Province%20du%20Hainaut/7100/Haine-Saint-Paul?country=BE&field_product_type_value=oil_be&field_minimum_quantity_value=2000&field_unit_value=All&field_product_subtype_value=oil_be_standard&field_campaign_target_id=&maximum_quantity=1000"
   interval_hours: 24
   mqtt_host: ""
   mqtt_port: 1883
@@ -20,6 +21,7 @@ options:
 schema:
   quantity_liters: "int(500,10000)"
   postcode: "str"
+  groupasol_url: "str"
   interval_hours: "int(1,168)"
   mqtt_host: "str?"
   mqtt_port: "port?"

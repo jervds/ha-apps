@@ -1,4 +1,4 @@
-"""Mazout Tracker — Récupère les prix du mazout (Lurquin & Jasmin) et les publie en MQTT Discovery."""
+"""Mazout Tracker — Récupère les prix du mazout (€/L) chez Lurquin, Jasmin et Groupasol et les publie en MQTT Discovery."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,8 +17,14 @@ OPTIONS_PATH = "/data/options.json"
 LURQUIN_URL = "https://www.mazout-lurquin.be/livreur-mazout.php"
 JASMIN_URL = "https://mazout-jasmin.be/produits/mazout/"
 JASMIN_AJAX_URL = "https://mazout-jasmin.be/wp-admin/admin-ajax.php"
+DEFAULT_GROUPASOL_URL = (
+    "https://groupasol.com/fr/prix/Mazout/Belgique/Province%20du%20Hainaut/7100/Haine-Saint-Paul"
+    "?country=BE&field_product_type_value=oil_be&field_minimum_quantity_value=2000"
+    "&field_unit_value=All&field_product_subtype_value=oil_be_standard"
+    "&field_campaign_target_id=&maximum_quantity=1000"
+)
 REQUEST_TIMEOUT = 20
-USER_AGENT = "Mozilla/5.0 (compatible; HomeAssistant-MazoutTracker/0.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; HomeAssistant-MazoutTracker/0.2)"
 
 _running = True
 
@@ -56,7 +62,7 @@ def _http_session() -> requests.Session:
 
 
 def _parse_be_eur(html_fragment: str) -> float:
-    """Convertit un montant WooCommerce belge/français (ex: '2.399' ou '1,1995') en float."""
+    """Convertit un montant belge/français (ex: '2.399' ou '1,1995') en float."""
     text = re.sub(r"<[^>]+>", "", html_fragment)
     text = html_lib.unescape(text).replace("€", "").replace("\xa0", "").replace(" ", "").strip()
     if "," in text:
@@ -162,6 +168,41 @@ def fetch_jasmin_price(quantity_liters: int = 2000, postcode: str = "7130") -> M
     )
 
 
+def fetch_groupasol_price(url: str = DEFAULT_GROUPASOL_URL, quantity_liters: int = 2000) -> MazoutQuote:
+    """Récupère le meilleur prix au litre sur Groupasol."""
+    with _http_session() as session:
+        resp = session.get(url, timeout=REQUEST_TIMEOUT)
+        resp.raise_for_status()
+        page_text = html_lib.unescape(resp.text)
+
+    match = re.search(
+        r"Meilleur prix Groupasol.*?soit[\s\xa0]+([\d.,]+)[\s\xa0]*€/L",
+        page_text,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        match = re.search(
+            r"Prix Groupasol[\s\xa0]+([\d.,]+)[\s\xa0]*€/L",
+            page_text,
+            re.IGNORECASE,
+        )
+    if not match:
+        raise ValueError("Prix Groupasol (€/L) introuvable sur la page")
+
+    unit_eur = round(float(match.group(1).replace(",", ".")), 4)
+    total_eur = round(unit_eur * quantity_liters, 2)
+    return MazoutQuote(
+        supplier_slug="groupasol",
+        supplier_name="Groupasol",
+        product="Mazout standard",
+        quantity_liters=quantity_liters,
+        total_eur=total_eur,
+        unit_eur_per_l=unit_eur,
+        url=url,
+        extra_attrs={},
+    )
+
+
 def connect_mqtt(host: str, port: int, username: str, password: str) -> mqtt.Client:
     """Connecte le client MQTT."""
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="ha_mazout_tracker")
@@ -172,21 +213,27 @@ def connect_mqtt(host: str, port: int, username: str, password: str) -> mqtt.Cli
     return client
 
 
-def publish_discovery(client: mqtt.Client, supplier_slug: str, supplier_name: str, quantity_liters: int) -> tuple[str, str]:
-    """Publie la configuration MQTT Discovery pour un fournisseur."""
+def clear_legacy_discovery(client: mqtt.Client) -> None:
+    """Supprime les anciennes entités 2000L (EUR) si présentes."""
+    for slug in ("lurquin", "jasmin"):
+        client.publish(f"homeassistant/sensor/mazout_tracker_{slug}/price/config", "", qos=1, retain=True)
+
+
+def publish_discovery(client: mqtt.Client, supplier_slug: str, supplier_name: str) -> tuple[str, str]:
+    """Publie la configuration MQTT Discovery (€/L) pour un fournisseur."""
     base_topic = f"mazout_tracker/{supplier_slug}"
-    state_topic = f"{base_topic}/state"
-    attrs_topic = f"{base_topic}/attributes"
-    discovery_topic = f"homeassistant/sensor/mazout_tracker_{supplier_slug}/price/config"
+    state_topic = f"{base_topic}/unit_state"
+    attrs_topic = f"{base_topic}/unit_attributes"
+    discovery_topic = f"homeassistant/sensor/mazout_tracker_{supplier_slug}/unit_price/config"
 
     payload = {
-        "name": f"Mazout {supplier_name} ({quantity_liters}L)",
-        "unique_id": f"mazout_tracker_{supplier_slug}_price",
+        "name": f"Mazout {supplier_name}",
+        "unique_id": f"mazout_tracker_{supplier_slug}_unit_price",
         "state_topic": state_topic,
         "json_attributes_topic": attrs_topic,
-        "unit_of_measurement": "EUR",
-        "device_class": "monetary",
+        "unit_of_measurement": "EUR/L",
         "state_class": "measurement",
+        "suggested_display_precision": 4,
         "icon": "mdi:barrel",
         "device": {
             "identifiers": ["mazout_tracker"],
@@ -202,21 +249,22 @@ def publish_discovery(client: mqtt.Client, supplier_slug: str, supplier_name: st
 
 
 def publish_quote(client: mqtt.Client, state_topic: str, attrs_topic: str, quote: MazoutQuote) -> None:
-    """Publie le prix et les attributs d'un fournisseur sur MQTT."""
+    """Publie le prix au litre et les attributs d'un fournisseur sur MQTT."""
     attrs = {
         "supplier": quote.supplier_name,
         "product": quote.product,
         "quantity_liters": quote.quantity_liters,
+        "total_eur": quote.total_eur,
         "unit_price_eur_per_l": quote.unit_eur_per_l,
         "url": quote.url,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         **quote.extra_attrs,
     }
-    client.publish(state_topic, f"{quote.total_eur:.2f}", qos=1, retain=True)
+    client.publish(state_topic, f"{quote.unit_eur_per_l:.4f}", qos=1, retain=True)
     client.publish(attrs_topic, json.dumps(attrs), qos=1, retain=True)
     print(
-        f"[INFO] {quote.supplier_name} ({quote.quantity_liters}L) = {quote.total_eur:.2f} EUR "
-        f"({quote.unit_eur_per_l:.4f} EUR/L)",
+        f"[INFO] {quote.supplier_name} = {quote.unit_eur_per_l:.4f} EUR/L "
+        f"({quote.quantity_liters}L: {quote.total_eur:.2f} EUR)",
         flush=True,
     )
 
@@ -228,6 +276,7 @@ def main() -> int:
     options = load_options()
     quantity_liters = max(500, int(options.get("quantity_liters", 2000)))
     postcode = str(options.get("postcode", "7130")).strip() or "7130"
+    groupasol_url = str(options.get("groupasol_url", DEFAULT_GROUPASOL_URL)).strip() or DEFAULT_GROUPASOL_URL
     interval_hours = max(1, int(options.get("interval_hours", 24)))
     interval_seconds = interval_hours * 3600
 
@@ -243,14 +292,17 @@ def main() -> int:
     )
 
     client = connect_mqtt(mqtt_host, mqtt_port, mqtt_user, mqtt_pass)
+    clear_legacy_discovery(client)
     topics = {
-        "lurquin": publish_discovery(client, "lurquin", "Lurquin", quantity_liters),
-        "jasmin": publish_discovery(client, "jasmin", "Jasmin", quantity_liters),
+        "lurquin": publish_discovery(client, "lurquin", "Lurquin"),
+        "jasmin": publish_discovery(client, "jasmin", "Jasmin"),
+        "groupasol": publish_discovery(client, "groupasol", "Groupasol"),
     }
 
     fetchers = {
         "lurquin": lambda: fetch_lurquin_price(quantity_liters),
         "jasmin": lambda: fetch_jasmin_price(quantity_liters, postcode),
+        "groupasol": lambda: fetch_groupasol_price(groupasol_url, quantity_liters),
     }
 
     try:
