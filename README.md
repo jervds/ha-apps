@@ -5,6 +5,7 @@ Dépôt d'applications (add-ons) Home Assistant personnalisées.
 ## Applications disponibles
 
 - [**Market Tracker**](./market-tracker/) : récupération périodique des cours crypto depuis l'API publique Binance et publication vers Home Assistant via **MQTT Discovery**.
+- [**Mazout Tracker**](./mazout-tracker/) : suivi quotidien des prix du mazout de chauffage (2000 L) chez Lurquin et Jasmin et publication vers Home Assistant via **MQTT Discovery**.
 
 ## Installation dans Home Assistant
 
