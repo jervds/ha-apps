@@ -11,4 +11,4 @@ Dépôt d'applications (add-ons) Home Assistant personnalisées.
 
 1. Aller dans **Paramètres → Modules complémentaires (Apps) → Boutique des modules complémentaires → ⋮ → Dépôts**.
 2. Ajouter l'URL : `https://github.com/jervds/ha-apps`
-3. Installer **Market Tracker**, configurer le symbole (ex. `BTCEUR`) et l'intervalle (par défaut `15` minutes), puis démarrer.
+3. Installer **Market Tracker**, configurer la liste des symboles (ex. `BTCEUR`, `ETHEUR`) et l'intervalle (par défaut `15` minutes), puis démarrer.
