@@ -1,8 +1,10 @@
-"""Market Tracker — Récupère les cours et indicateurs techniques depuis Binance via MQTT Discovery."""
+"""Market Tracker — Récupère les cours, indicateurs techniques (Binance) et résumés (CoinGecko) via MQTT Discovery."""
 
 from datetime import datetime, timezone
+import html
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -13,8 +15,26 @@ import requests
 OPTIONS_PATH = "/data/options.json"
 BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/24hr"
 BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
+COINGECKO_COIN_URL = "https://api.coingecko.com/api/v3/coins/{coin_id}"
+COINGECKO_SEARCH_URL = "https://api.coingecko.com/api/v3/search"
+
+KNOWN_COINGECKO_IDS = {
+    "BTC": "bitcoin",
+    "ETH": "ethereum",
+    "SOL": "solana",
+    "XRP": "ripple",
+    "SUI": "sui",
+    "ARB": "arbitrum",
+    "OP": "optimism",
+    "BNB": "binancecoin",
+    "ADA": "cardano",
+    "DOGE": "dogecoin",
+    "LINK": "chainlink",
+    "AVAX": "avalanche-2",
+}
 
 _running = True
+_scope_cache: dict[str, dict] = {}
 
 
 def _handle_signal(signum, _frame):
@@ -46,6 +66,13 @@ def parse_symbols(options: dict) -> list[str]:
     return symbols or ["BTCEUR"]
 
 
+def extract_base_asset(symbol: str) -> str:
+    for quote in ("USDT", "USDC", "EUR", "USD", "BTC"):
+        if symbol.endswith(quote) and len(symbol) > len(quote):
+            return symbol[: -len(quote)]
+    return symbol
+
+
 def infer_unit(symbol: str) -> str:
     for quote, unit in (("EUR", "EUR"), ("USDT", "USD"), ("USDC", "USD"), ("USD", "USD"), ("BTC", "BTC")):
         if symbol.endswith(quote):
@@ -63,6 +90,73 @@ def infer_icon(symbol: str) -> str:
 
 def format_price(value: float) -> float:
     return round(value, 2) if value >= 1 else round(value, 6)
+
+
+def clean_description(raw_html: str, max_len: int = 550) -> str:
+    """Nettoie le HTML CoinGecko et tronque proprement à la fin d'une phrase."""
+    text = html.unescape(re.sub(r"<[^>]+>", "", raw_html or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= max_len:
+        return text
+    cut = text[:max_len]
+    last_dot = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if last_dot > 120:
+        return cut[: last_dot + 1].strip()
+    return cut.rstrip() + "…"
+
+
+def resolve_coingecko_id(base: str) -> str | None:
+    if base in KNOWN_COINGECKO_IDS:
+        return KNOWN_COINGECKO_IDS[base]
+    try:
+        resp = requests.get(COINGECKO_SEARCH_URL, params={"query": base}, timeout=10)
+        resp.raise_for_status()
+        for coin in resp.json().get("coins", []):
+            if str(coin.get("symbol", "")).upper() == base:
+                return coin.get("id")
+    except Exception as err:
+        print(f"[WARN] Recherche CoinGecko échouée pour {base}: {err}", flush=True)
+    return None
+
+
+def get_crypto_scope(symbol: str) -> dict:
+    """Récupère et met en cache le résumé du projet depuis l'API publique CoinGecko."""
+    base = extract_base_asset(symbol)
+    if base in _scope_cache:
+        return _scope_cache[base]
+
+    coin_id = resolve_coingecko_id(base)
+    if not coin_id:
+        return {}
+
+    try:
+        resp = requests.get(
+            COINGECKO_COIN_URL.format(coin_id=coin_id),
+            params={
+                "localization": "true",
+                "tickers": "false",
+                "market_data": "false",
+                "community_data": "false",
+                "developer_data": "false",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        desc_map = data.get("description") or {}
+        raw_desc = desc_map.get("fr") or desc_map.get("en") or ""
+        categories = [c for c in (data.get("categories") or []) if c][:4]
+        scope = {
+            "project_name": data.get("name") or base,
+            "project_summary": clean_description(raw_desc),
+            "project_categories": ", ".join(categories),
+        }
+        _scope_cache[base] = scope
+        print(f"[INFO] Résumé CoinGecko chargé pour {base} ({coin_id})", flush=True)
+        return scope
+    except Exception as err:
+        print(f"[WARN] Impossible de récupérer le résumé CoinGecko pour {base}: {err}", flush=True)
+        return {}
 
 
 def compute_ema(closes: list[float], period: int) -> float | None:
@@ -256,6 +350,7 @@ def main() -> int:
                 try:
                     data = fetch_binance_ticker(sym)
                     indicators = fetch_binance_indicators(sym)
+                    scope = get_crypto_scope(sym)
                     price = format_price(float(data["lastPrice"]))
                     attrs = {
                         "symbol": sym,
@@ -266,6 +361,7 @@ def main() -> int:
                         "source": "binance",
                         "updated_at": datetime.now(timezone.utc).isoformat(),
                         **indicators,
+                        **scope,
                     }
                     client.publish(sym_topics["state"], str(price), qos=1, retain=True)
                     client.publish(sym_topics["attrs"], json.dumps(attrs), qos=1, retain=True)

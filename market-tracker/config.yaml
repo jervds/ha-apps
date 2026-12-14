@@ -1,6 +1,6 @@
 name: "Market Tracker"
 description: "Suivi des cours crypto depuis Binance et publication vers Home Assistant via MQTT Discovery."
-version: "0.3.0"
+version: "0.4.0"
 slug: "market_tracker"
 url: "https://github.com/jervds/ha-apps/tree/main/market-tracker"
 init: false
@@ -13,6 +13,8 @@ options:
   symbols:
     - "BTCEUR"
     - "ETHEUR"
+    - "SOLEUR"
+    - "XRPEUR"
   interval_minutes: 15
   mqtt_host: ""
   mqtt_port: 1883
