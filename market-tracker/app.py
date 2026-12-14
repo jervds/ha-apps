@@ -1,4 +1,4 @@
-"""Market Tracker — Récupère les cours depuis Binance et les publie en MQTT Discovery."""
+"""Market Tracker — Récupère les cours et indicateurs techniques depuis Binance via MQTT Discovery."""
 
 from datetime import datetime, timezone
 import json
@@ -12,6 +12,7 @@ import requests
 
 OPTIONS_PATH = "/data/options.json"
 BINANCE_TICKER_URL = "https://api.binance.com/api/v3/ticker/24hr"
+BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 
 _running = True
 
@@ -64,10 +65,86 @@ def format_price(value: float) -> float:
     return round(value, 2) if value >= 1 else round(value, 6)
 
 
+def compute_ema(closes: list[float], period: int) -> float | None:
+    """Calcule l'EMA sur une série de prix de clôture."""
+    if len(closes) < period:
+        return None
+    k = 2.0 / (period + 1)
+    ema = sum(closes[:period]) / period
+    for price in closes[period:]:
+        ema = price * k + ema * (1.0 - k)
+    return ema
+
+
+def compute_rsi(closes: list[float], period: int = 14) -> float | None:
+    """Calcule le RSI (méthode de Wilder) sur une série de prix de clôture."""
+    if len(closes) <= period:
+        return None
+    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    gains = [max(d, 0.0) for d in deltas]
+    losses = [abs(min(d, 0.0)) for d in deltas]
+
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for g, l in zip(gains[period:], losses[period:]):
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + l) / period
+
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
+
 def fetch_binance_ticker(symbol: str) -> dict:
     resp = requests.get(BINANCE_TICKER_URL, params={"symbol": symbol}, timeout=15)
     resp.raise_for_status()
     return resp.json()
+
+
+def fetch_binance_indicators(symbol: str, interval: str = "1h", limit: int = 100) -> dict:
+    """Récupère les bougies Binance et calcule RSI(14), EMA(20), EMA(50)."""
+    resp = requests.get(
+        BINANCE_KLINES_URL,
+        params={"symbol": symbol, "interval": interval, "limit": limit},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    klines = resp.json()
+    closes = [float(k[4]) for k in klines]
+
+    rsi_14 = compute_rsi(closes, 14)
+    ema_20_raw = compute_ema(closes, 20)
+    ema_50_raw = compute_ema(closes, 50)
+    ema_20 = format_price(ema_20_raw) if ema_20_raw is not None else None
+    ema_50 = format_price(ema_50_raw) if ema_50_raw is not None else None
+
+    if rsi_14 is None:
+        rsi_signal = "Indisponible"
+    elif rsi_14 < 30:
+        rsi_signal = "Survendu (<30)"
+    elif rsi_14 > 70:
+        rsi_signal = "Suracheté (>70)"
+    else:
+        rsi_signal = "Neutre (30-70)"
+
+    if ema_20_raw is None or ema_50_raw is None:
+        trend_ema = "Indisponible"
+    elif ema_20_raw > ema_50_raw:
+        trend_ema = "Haussière"
+    elif ema_20_raw < ema_50_raw:
+        trend_ema = "Baissière"
+    else:
+        trend_ema = "Neutre"
+
+    return {
+        "rsi_14": rsi_14,
+        "rsi_signal": rsi_signal,
+        "ema_20": ema_20,
+        "ema_50": ema_50,
+        "trend_ema": trend_ema,
+        "indicators_interval": interval,
+    }
 
 
 def connect_mqtt(host: str, port: int, username: str, password: str) -> mqtt.Client:
@@ -87,15 +164,15 @@ DEVICE_INFO = {
 }
 
 
-def publish_symbol_discovery(client: mqtt.Client, symbol: str) -> tuple[str, str]:
+def publish_symbol_discovery(client: mqtt.Client, symbol: str) -> dict[str, str]:
     slug = symbol.lower()
     base_topic = f"market_tracker/{slug}"
     state_topic = f"{base_topic}/state"
     attrs_topic = f"{base_topic}/attributes"
-    discovery_topic = f"homeassistant/sensor/market_tracker_{slug}/price/config"
+    rsi_topic = f"{base_topic}/rsi_14"
 
     unit = infer_unit(symbol)
-    payload = {
+    price_payload = {
         "name": f"Binance {symbol}",
         "unique_id": f"market_tracker_binance_{slug}_price",
         "state_topic": state_topic,
@@ -105,11 +182,21 @@ def publish_symbol_discovery(client: mqtt.Client, symbol: str) -> tuple[str, str
         "device": DEVICE_INFO,
     }
     if unit:
-        payload["unit_of_measurement"] = unit
+        price_payload["unit_of_measurement"] = unit
 
-    client.publish(discovery_topic, json.dumps(payload), qos=1, retain=True)
-    print(f"[INFO] MQTT Discovery publié sur {discovery_topic}", flush=True)
-    return state_topic, attrs_topic
+    rsi_payload = {
+        "name": f"Binance {symbol} RSI 14",
+        "unique_id": f"market_tracker_binance_{slug}_rsi_14",
+        "state_topic": rsi_topic,
+        "icon": "mdi:sine-wave",
+        "state_class": "measurement",
+        "device": DEVICE_INFO,
+    }
+
+    client.publish(f"homeassistant/sensor/market_tracker_{slug}/price/config", json.dumps(price_payload), qos=1, retain=True)
+    client.publish(f"homeassistant/sensor/market_tracker_{slug}/rsi_14/config", json.dumps(rsi_payload), qos=1, retain=True)
+    print(f"[INFO] MQTT Discovery publié pour {symbol} (prix + RSI 14)", flush=True)
+    return {"state": state_topic, "attrs": attrs_topic, "rsi": rsi_topic}
 
 
 def publish_symbols_summary(client: mqtt.Client, symbols: list[str]) -> None:
@@ -165,9 +252,10 @@ def main() -> int:
             for sym in symbols:
                 if not _running:
                     break
-                state_topic, attrs_topic = topics[sym]
+                sym_topics = topics[sym]
                 try:
                     data = fetch_binance_ticker(sym)
+                    indicators = fetch_binance_indicators(sym)
                     price = format_price(float(data["lastPrice"]))
                     attrs = {
                         "symbol": sym,
@@ -177,11 +265,14 @@ def main() -> int:
                         "volume_24h": round(float(data["volume"]), 4),
                         "source": "binance",
                         "updated_at": datetime.now(timezone.utc).isoformat(),
+                        **indicators,
                     }
-                    client.publish(state_topic, str(price), qos=1, retain=True)
-                    client.publish(attrs_topic, json.dumps(attrs), qos=1, retain=True)
+                    client.publish(sym_topics["state"], str(price), qos=1, retain=True)
+                    client.publish(sym_topics["attrs"], json.dumps(attrs), qos=1, retain=True)
+                    if indicators["rsi_14"] is not None:
+                        client.publish(sym_topics["rsi"], str(indicators["rsi_14"]), qos=1, retain=True)
                     print(
-                        f"[INFO] {sym} = {price} (24h: {attrs['price_change_percent_24h']}%)",
+                        f"[INFO] {sym} = {price} (24h: {attrs['price_change_percent_24h']}%, RSI14: {indicators['rsi_14']}, EMA: {indicators['trend_ema']})",
                         flush=True,
                     )
                 except Exception as err:
