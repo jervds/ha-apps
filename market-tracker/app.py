@@ -92,6 +92,10 @@ def format_price(value: float) -> float:
     return round(value, 2) if value >= 1 else round(value, 6)
 
 
+def format_delta(value: float, ref_price: float) -> float:
+    return round(value, 2) if ref_price >= 1 else round(value, 5)
+
+
 def clean_description(raw_html: str, max_len: int = 550) -> str:
     """Nettoie le HTML CoinGecko et tronque proprement à la fin d'une phrase."""
     text = html.unescape(re.sub(r"<[^>]+>", "", raw_html or ""))
@@ -159,15 +163,54 @@ def get_crypto_scope(symbol: str) -> dict:
         return {}
 
 
-def compute_ema(closes: list[float], period: int) -> float | None:
-    """Calcule l'EMA sur une série de prix de clôture."""
+def compute_ema_series(closes: list[float], period: int) -> list[float]:
+    """Calcule la série complète d'EMA à partir de l'indice (period - 1)."""
     if len(closes) < period:
-        return None
+        return []
     k = 2.0 / (period + 1)
     ema = sum(closes[:period]) / period
+    series = [ema]
     for price in closes[period:]:
         ema = price * k + ema * (1.0 - k)
-    return ema
+        series.append(ema)
+    return series
+
+
+def compute_ema(closes: list[float], period: int) -> float | None:
+    """Calcule la dernière valeur d'EMA sur une série de prix de clôture."""
+    series = compute_ema_series(closes, period)
+    return series[-1] if series else None
+
+
+def compute_macd(closes: list[float], fast: int = 12, slow: int = 26, signal_period: int = 9) -> dict:
+    """Calcule le MACD (12, 26, 9) : ligne MACD, ligne de signal et histogramme."""
+    if len(closes) < slow + signal_period - 1:
+        return {"macd": None, "macd_signal": None, "macd_hist": None}
+    ema_fast = compute_ema_series(closes, fast)
+    ema_slow = compute_ema_series(closes, slow)
+    offset = slow - fast
+    macd_series = [f - s for f, s in zip(ema_fast[offset:], ema_slow)]
+    signal_series = compute_ema_series(macd_series, signal_period)
+    if not signal_series:
+        return {"macd": None, "macd_signal": None, "macd_hist": None}
+    macd_val = macd_series[-1]
+    signal_val = signal_series[-1]
+    return {"macd": macd_val, "macd_signal": signal_val, "macd_hist": macd_val - signal_val}
+
+
+def compute_bollinger_bands(closes: list[float], period: int = 20, num_std: float = 2.0) -> dict:
+    """Calcule les Bandes de Bollinger (20, 2) sur les derniers prix de clôture."""
+    if len(closes) < period:
+        return {"bb_upper": None, "bb_middle": None, "bb_lower": None, "bb_position": None}
+    window = closes[-period:]
+    middle = sum(window) / period
+    variance = sum((x - middle) ** 2 for x in window) / period
+    std = variance ** 0.5
+    upper = middle + num_std * std
+    lower = middle - num_std * std
+    last_close = closes[-1]
+    position = round(((last_close - lower) / (upper - lower)) * 100, 1) if upper > lower else None
+    return {"bb_upper": upper, "bb_middle": middle, "bb_lower": lower, "bb_position": position}
 
 
 def compute_rsi(closes: list[float], period: int = 14) -> float | None:
@@ -196,8 +239,8 @@ def fetch_binance_ticker(symbol: str) -> dict:
     return resp.json()
 
 
-def fetch_binance_indicators(symbol: str, interval: str = "1h", limit: int = 100) -> dict:
-    """Récupère les bougies Binance et calcule RSI(14), EMA(20), EMA(50)."""
+def fetch_binance_indicators(symbol: str, interval: str = "1h", limit: int = 300) -> dict:
+    """Récupère les bougies Binance et calcule RSI(14), EMA(20/50/200), MACD(12,26,9) et Bollinger(20,2)."""
     resp = requests.get(
         BINANCE_KLINES_URL,
         params={"symbol": symbol, "interval": interval, "limit": limit},
@@ -206,12 +249,26 @@ def fetch_binance_indicators(symbol: str, interval: str = "1h", limit: int = 100
     resp.raise_for_status()
     klines = resp.json()
     closes = [float(k[4]) for k in klines]
+    last_close = closes[-1] if closes else 0.0
 
     rsi_14 = compute_rsi(closes, 14)
     ema_20_raw = compute_ema(closes, 20)
     ema_50_raw = compute_ema(closes, 50)
+    ema_200_raw = compute_ema(closes, 200)
     ema_20 = format_price(ema_20_raw) if ema_20_raw is not None else None
     ema_50 = format_price(ema_50_raw) if ema_50_raw is not None else None
+    ema_200 = format_price(ema_200_raw) if ema_200_raw is not None else None
+
+    macd_raw = compute_macd(closes)
+    macd = format_delta(macd_raw["macd"], last_close) if macd_raw["macd"] is not None else None
+    macd_signal = format_delta(macd_raw["macd_signal"], last_close) if macd_raw["macd_signal"] is not None else None
+    macd_hist = format_delta(macd_raw["macd_hist"], last_close) if macd_raw["macd_hist"] is not None else None
+
+    bb_raw = compute_bollinger_bands(closes)
+    bb_upper = format_price(bb_raw["bb_upper"]) if bb_raw["bb_upper"] is not None else None
+    bb_middle = format_price(bb_raw["bb_middle"]) if bb_raw["bb_middle"] is not None else None
+    bb_lower = format_price(bb_raw["bb_lower"]) if bb_raw["bb_lower"] is not None else None
+    bb_position = bb_raw["bb_position"]
 
     if rsi_14 is None:
         rsi_signal = "Indisponible"
@@ -231,12 +288,54 @@ def fetch_binance_indicators(symbol: str, interval: str = "1h", limit: int = 100
     else:
         trend_ema = "Neutre"
 
+    if ema_200_raw is None:
+        trend_ema_200 = "Indisponible"
+    elif last_close > ema_200_raw:
+        trend_ema_200 = "Haussière"
+    elif last_close < ema_200_raw:
+        trend_ema_200 = "Baissière"
+    else:
+        trend_ema_200 = "Neutre"
+
+    if macd_hist is None:
+        macd_trend = "Indisponible"
+    elif macd_hist > 0:
+        macd_trend = "Haussier"
+    elif macd_hist < 0:
+        macd_trend = "Baissier"
+    else:
+        macd_trend = "Neutre"
+
+    if bb_position is None:
+        bb_signal = "Indisponible"
+    elif bb_position < 0:
+        bb_signal = "Sous bande basse"
+    elif bb_position > 100:
+        bb_signal = "Au-dessus bande haute"
+    elif bb_position < 20:
+        bb_signal = "Zone basse (<20%)"
+    elif bb_position > 80:
+        bb_signal = "Zone haute (>80%)"
+    else:
+        bb_signal = "Dans les bandes"
+
     return {
         "rsi_14": rsi_14,
         "rsi_signal": rsi_signal,
         "ema_20": ema_20,
         "ema_50": ema_50,
+        "ema_200": ema_200,
         "trend_ema": trend_ema,
+        "trend_ema_200": trend_ema_200,
+        "macd": macd,
+        "macd_signal": macd_signal,
+        "macd_hist": macd_hist,
+        "macd_trend": macd_trend,
+        "bb_upper": bb_upper,
+        "bb_middle": bb_middle,
+        "bb_lower": bb_lower,
+        "bb_position": bb_position,
+        "bb_signal": bb_signal,
         "indicators_interval": interval,
     }
 
@@ -258,12 +357,22 @@ DEVICE_INFO = {
 }
 
 
+INDICATOR_SENSORS = (
+    ("rsi_14", "RSI 14", "mdi:sine-wave", False),
+    ("ema_200", "EMA 200", "mdi:chart-line-variant", True),
+    ("bb_upper", "Bollinger Haute", "mdi:arrow-collapse-up", True),
+    ("bb_lower", "Bollinger Basse", "mdi:arrow-collapse-down", True),
+    ("macd", "MACD", "mdi:chart-bell-curve-cumulative", False),
+    ("macd_signal", "MACD Signal", "mdi:chart-bell-curve", False),
+    ("macd_hist", "MACD Histogramme", "mdi:chart-bar", False),
+)
+
+
 def publish_symbol_discovery(client: mqtt.Client, symbol: str) -> dict[str, str]:
     slug = symbol.lower()
     base_topic = f"market_tracker/{slug}"
     state_topic = f"{base_topic}/state"
     attrs_topic = f"{base_topic}/attributes"
-    rsi_topic = f"{base_topic}/rsi_14"
 
     unit = infer_unit(symbol)
     price_payload = {
@@ -278,19 +387,26 @@ def publish_symbol_discovery(client: mqtt.Client, symbol: str) -> dict[str, str]
     if unit:
         price_payload["unit_of_measurement"] = unit
 
-    rsi_payload = {
-        "name": f"Binance {symbol} RSI 14",
-        "unique_id": f"market_tracker_binance_{slug}_rsi_14",
-        "state_topic": rsi_topic,
-        "icon": "mdi:sine-wave",
-        "state_class": "measurement",
-        "device": DEVICE_INFO,
-    }
-
     client.publish(f"homeassistant/sensor/market_tracker_{slug}/price/config", json.dumps(price_payload), qos=1, retain=True)
-    client.publish(f"homeassistant/sensor/market_tracker_{slug}/rsi_14/config", json.dumps(rsi_payload), qos=1, retain=True)
-    print(f"[INFO] MQTT Discovery publié pour {symbol} (prix + RSI 14)", flush=True)
-    return {"state": state_topic, "attrs": attrs_topic, "rsi": rsi_topic}
+
+    topics: dict[str, str] = {"state": state_topic, "attrs": attrs_topic}
+    for key, label, icon, has_unit in INDICATOR_SENSORS:
+        ind_topic = f"{base_topic}/{key}"
+        ind_payload = {
+            "name": f"Binance {symbol} {label}",
+            "unique_id": f"market_tracker_binance_{slug}_{key}",
+            "state_topic": ind_topic,
+            "icon": icon,
+            "state_class": "measurement",
+            "device": DEVICE_INFO,
+        }
+        if has_unit and unit:
+            ind_payload["unit_of_measurement"] = unit
+        client.publish(f"homeassistant/sensor/market_tracker_{slug}/{key}/config", json.dumps(ind_payload), qos=1, retain=True)
+        topics[key] = ind_topic
+
+    print(f"[INFO] MQTT Discovery publié pour {symbol} (prix + indicateurs)", flush=True)
+    return topics
 
 
 def publish_symbols_summary(client: mqtt.Client, symbols: list[str]) -> None:
@@ -365,10 +481,11 @@ def main() -> int:
                     }
                     client.publish(sym_topics["state"], str(price), qos=1, retain=True)
                     client.publish(sym_topics["attrs"], json.dumps(attrs), qos=1, retain=True)
-                    if indicators["rsi_14"] is not None:
-                        client.publish(sym_topics["rsi"], str(indicators["rsi_14"]), qos=1, retain=True)
+                    for key, _, _, _ in INDICATOR_SENSORS:
+                        if indicators.get(key) is not None:
+                            client.publish(sym_topics[key], str(indicators[key]), qos=1, retain=True)
                     print(
-                        f"[INFO] {sym} = {price} (24h: {attrs['price_change_percent_24h']}%, RSI14: {indicators['rsi_14']}, EMA: {indicators['trend_ema']})",
+                        f"[INFO] {sym} = {price} (24h: {attrs['price_change_percent_24h']}%, RSI14: {indicators['rsi_14']}, EMA: {indicators['trend_ema']}, MACD: {indicators['macd_trend']})",
                         flush=True,
                     )
                 except Exception as err:
